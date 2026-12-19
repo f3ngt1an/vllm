@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.distributed.utils import StatelessProcessGroup
@@ -37,8 +37,9 @@ from .base_device_communicator import All2AllManagerBase, Cache
 if TYPE_CHECKING:
     from flashinfer.fused_moe import QuantFormat
     from flashinfer.moe_ep import NVLinkOneSidedAlltoAll, NVLinkTwoSidedAlltoAll
+    from nccl.core import Communicator  # type: ignore[import-not-found]
 
-    from .nccl_ep import NcclEPHandles
+    from .nccl_ep import NcclEPGroupCache, NcclEPHandles
     from .pynccl import PyNcclCommunicator
 
 
@@ -1325,7 +1326,14 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
 
 
 class NcclEPAll2AllManager(All2AllManagerBase):
-    """Share native NCCL-EP groups and routing handles across MoE layers."""
+    """Share native NCCL-EP groups and routing handles across MoE layers.
+
+    With elastic EP, each resize creates a new manager while the Groups keep
+    serving, so all managers share one Group cache. Each manager owns the
+    communicator that the cache made for its EP group.
+    """
+
+    _elastic_cache: "NcclEPGroupCache | None" = None
 
     def __init__(
         self,
@@ -1339,11 +1347,38 @@ class NcclEPAll2AllManager(All2AllManagerBase):
         if not has_nccl_ep():
             raise RuntimeError(nccl_ep_unavailable_reason())
         super().__init__(cpu_group, tcp_store_group)
-        self._group_cache = NcclEPGroupCache(
-            cpu_group, tcp_store_group, pynccl_comm=pynccl_comm
-        )
+        config = get_current_vllm_config_or_none()
+        if config is None or not config.parallel_config.enable_elastic_ep:
+            self._group_cache = NcclEPGroupCache(
+                cpu_group, tcp_store_group, pynccl_comm=pynccl_comm
+            )
+        else:
+            parallel_config = config.parallel_config
+            if NcclEPAll2AllManager._elastic_cache is None:
+                from nccl import ep as nccl_ep  # type: ignore[import-not-found]
+
+                if not hasattr(nccl_ep, "ElasticityMode"):
+                    raise RuntimeError(
+                        "Elastic EP needs an nccl-extensions build with elastic "
+                        "NCCL-EP Groups (newer than 0.3.0)."
+                    )
+                NcclEPAll2AllManager._elastic_cache = NcclEPGroupCache(
+                    cpu_group,
+                    tcp_store_group,
+                    pynccl_comm=None,
+                    max_num_ranks=parallel_config.tensor_parallel_size
+                    * parallel_config.prefill_context_parallel_size
+                    * parallel_config.elastic_ep_max_dp_size,
+                    joining=envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH,
+                )
+            self._group_cache = NcclEPAll2AllManager._elastic_cache
+        self._comm: Communicator | None = None
         self._closing = False
         self._lock = threading.Lock()
+
+    @property
+    def max_num_ep_ranks(self) -> int:
+        return self._group_cache.num_ranks
 
     def get_handle(self, kwargs: dict[str, Any]) -> "NcclEPHandles":
         """Return shared routing Handles backed by shared Groups.
@@ -1372,7 +1407,7 @@ class NcclEPAll2AllManager(All2AllManagerBase):
         with self._lock:
             if self._closing:
                 raise RuntimeError("NCCL-EP manager is shutting down.")
-            return self._group_cache.get_or_create(
+            handles = self._group_cache.get_or_create(
                 prefill=kwargs["prefill"],
                 decode=kwargs.get("decode"),
                 num_experts=kwargs["num_experts"],
@@ -1380,6 +1415,20 @@ class NcclEPAll2AllManager(All2AllManagerBase):
                 token_bytes=kwargs["token_bytes"],
                 num_ubatches=kwargs.get("num_ubatches", 1),
             )
+            if self._comm is None:
+                self._comm = self._group_cache.comm
+            return handles
+
+    def stage_ep_size(self) -> None:
+        self._comm = self._group_cache.prepare_resize(
+            self.cpu_group, self.tcp_store_group
+        )
+
+    def commit_ep_size(self) -> None:
+        self._group_cache.finish_resize()
+
+    def leave_ep(self) -> None:
+        self._group_cache.leave()
 
     def max_sms_used(self) -> int | None:
         with self._lock:
@@ -1391,7 +1440,15 @@ class NcclEPAll2AllManager(All2AllManagerBase):
             if self._closing:
                 raise RuntimeError("NCCL-EP manager teardown has already started.")
             self._closing = True
-        self._group_cache.destroy()
+        cache = self._group_cache
+        if cache.comm is not self._comm:
+            # A resize replaced this EP group; the Groups hold nothing on it.
+            if self._comm is not None:
+                self._comm.destroy()
+            return
+        if NcclEPAll2AllManager._elastic_cache is cache:
+            NcclEPAll2AllManager._elastic_cache = None
+        cache.destroy()
 
 
 class MoonEPAll2AllManager(All2AllManagerBase):

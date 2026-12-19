@@ -74,7 +74,7 @@ def can_reuse_fused_moe_kernel(parallel_config: ParallelConfig) -> bool:
     The EP backend must preserve its CUDA graph entries when ranks are connected,
     disconnected, masked, or unmasked.
     """
-    return parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep")
+    return parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep", "nccl_ep")
 
 
 def batch_transfer_weights(
@@ -487,6 +487,7 @@ class ElasticEPScalingExecutor:
     def switch_and_remove(self) -> None:
         # Removing ranks skipped preparation, so wait for prior cleanup here.
         self._wait_for_group_cleanup()
+        get_ep_all2all_manager().leave_ep()
         self._release_cuda_graphs()
         retired_groups = _replace_active_groups(
             world=None, dp=None, ep=None, eplb=None, node_count=None
@@ -624,6 +625,7 @@ class ElasticEPScalingExecutor:
         else:
             mapping = self.receive_expert_mapping()
             self.worker.model_runner.setup_eplb_from_mapping(mapping)
+            get_ep_all2all_manager().commit_ep_size()
         if not self._can_reuse_fused_moe_kernel():
             # warm_and_capture's dummy run warms the deferred dp/ep groups.
             self.warm_and_capture()
@@ -635,6 +637,8 @@ class ElasticEPScalingExecutor:
             self._start_group_cleanup(retired_groups)
 
     def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
+        # The reshuffle's collectives hold removing ranks until the remaining
+        # ones commit, so leave_ep meets their commit_ep_size in one switch.
         self.perform_scale_down_eplb_reshuffle(new_dp_size)
         if removing:
             self.switch_and_remove()

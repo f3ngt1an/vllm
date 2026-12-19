@@ -737,9 +737,12 @@ class ParallelConfig:
         return value
 
     def _validate_nccl_ep(self) -> None:
-        if self.enable_elastic_ep:
-            raise ValueError("NCCL-EP cannot be used with --enable-elastic-ep.")
         config = resolve_nccl_ep_config(self.nccl_ep_config)
+        decode_algorithm = config.decode.algorithm if config.decode else None
+        if self.enable_elastic_ep and "ht" in (config.algorithm, decode_algorithm):
+            raise ValueError("Elastic EP with NCCL-EP supports only the LL algorithm.")
+        if self.enable_elastic_ep and self.enable_dbo:
+            raise ValueError("Elastic EP with NCCL-EP does not support DBO yet.")
         if (
             config.decode is not None
             and config.decode.uses_batched_experts != config.uses_batched_experts

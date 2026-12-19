@@ -137,7 +137,8 @@ def test_engine_args_rejects_comm_suspend_only_for_nccl_ep(mixtral_ep_args, back
     assert config.parallel_config.resolved_nccl_ep_config is None
 
 
-def test_llm_rejects_nccl_ep_with_elastic_ep(mixtral_ep_args):
+def test_llm_rejects_nccl_ep_ht_with_elastic_ep(mixtral_ep_args):
+    """Only LL NCCL-EP Groups can change membership."""
     from vllm import LLM
 
     mixtral_ep_args.data_parallel_size = 1
@@ -145,9 +146,8 @@ def test_llm_rejects_nccl_ep_with_elastic_ep(mixtral_ep_args):
     mixtral_ep_args.enable_eplb = True
     mixtral_ep_args.eplb_config.use_async = False
     mixtral_ep_args.enable_elastic_ep = True
-    with pytest.raises(
-        ValueError, match="NCCL-EP cannot be used with --enable-elastic-ep"
-    ):
+    mixtral_ep_args.nccl_ep_config = {"algorithm": "ht", "layout": "flat"}
+    with pytest.raises(ValueError, match="supports only the LL algorithm"):
         LLM.from_engine_args(mixtral_ep_args)
 
 
@@ -513,6 +513,10 @@ def test_nccl_ep_dbo_accepts_static_layouts(algorithm, layout, tp):
         (
             {"enable_dbo": True, "dbo_schedule": "all-reduce-overlap"},
             "all-reduce-overlap needs tensor parallelism",
+        ),
+        (
+            {"enable_dbo": True, "enable_eplb": True, "enable_elastic_ep": True},
+            "Elastic EP with NCCL-EP does not support DBO",
         ),
     ],
 )

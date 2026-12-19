@@ -188,6 +188,10 @@ class All2AllManagerBase:
     def commit_ep_size(self) -> None:
         pass
 
+    def leave_ep(self) -> None:
+        """Called at the switch on a rank that the next EP group excludes."""
+        pass
+
     @contextmanager
     def mask_remote_ranks(self) -> Generator[None]:
         yield

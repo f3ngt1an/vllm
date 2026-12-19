@@ -5,6 +5,7 @@ import tempfile
 import threading
 import weakref
 from collections import deque
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -15,9 +16,10 @@ import torch
 from packaging.version import Version
 
 from tests.kernels.moe.utils import make_dummy_moe_config
-from tests.utils import multi_gpu_test
+from tests.utils import multi_gpu_marks, multi_gpu_test
 from vllm import envs
 from vllm.config import (
+    EPLBConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
@@ -27,6 +29,7 @@ from vllm.config.nccl_ep import (
     Algorithm,
     Layout,
     NcclEPAlgorithmLayout,
+    NcclEPGroupConfig,
 )
 from vllm.distributed import (
     destroy_model_parallel,
@@ -35,6 +38,9 @@ from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from vllm.distributed.device_communicators.all2all import NcclEPAll2AllManager
+from vllm.distributed.device_communicators.nccl_ep import NcclEPGroupCache
+from vllm.distributed.utils import StatelessProcessGroup
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
@@ -102,6 +108,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 from vllm.utils.import_utils import has_nccl_ep
+from vllm.utils.network_utils import get_open_ports_list
 from vllm.v1.worker.ubatching import (
     dbo_maybe_run_recv_hook,
     dbo_register_recv_hook,
@@ -192,9 +199,14 @@ def _execute(
         reducer = TopKWeightAndReduceDelegate()
     else:
         assert recv_ids is not None and recv_weights is not None
-        expert_scale = (recv_ids + 1) * recv_weights
+        # Find local weights through the map the modular kernel would use.
+        local_map = adapter.dispatched_expert_map
+        if local_map is None:
+            local_map = expert_map
+        local = torch.where(recv_ids >= 0, local_map[recv_ids.clamp(min=0)], -1)
+        expert_scale = (local + first_local_expert + 1) * recv_weights
         weighted = recv[:, None, :] * expert_scale[..., None]
-        expert_output = torch.where(recv_ids[..., None] >= 0, weighted, 0).sum(1)
+        expert_output = torch.where(local[..., None] >= 0, weighted, 0).sum(1)
         reducer = TopKWeightAndReduceNoOP()
 
     adapter.finalize(output, expert_output.to(recv.dtype), weights, ids, False, reducer)
@@ -852,6 +864,320 @@ def test_nccl_ep_dispatch_combine(
 ):
     """Check weighted combine for each layout and masks during graph replay."""
     parallel_launch(2, _run_dispatch_combine, mode, None, False, graph_replay)
+
+
+def _phase_group(
+    pgi: ProcessGroupInfo, port: int, cpu_group: torch.distributed.ProcessGroup
+) -> tuple[torch.distributed.ProcessGroup, StatelessProcessGroup]:
+    """One resize phase's EP group, made on demand: only members can create it.
+
+    Phases hold ranks 0 to n - 1 of one node, so the store listens on 127.0.0.1.
+    """
+    store = StatelessProcessGroup.create(
+        host="127.0.0.1", port=port, rank=pgi.rank, world_size=cpu_group.size()
+    )
+    return cpu_group, store
+
+
+def _layer_expert_map(
+    num_ranks: int, first: int, local_experts: int, device: torch.device
+) -> torch.Tensor:
+    """The layer's global-to-local expert map, with -1 for other ranks' experts."""
+    expert_ids = torch.arange(num_ranks * local_experts, device=device) - first
+    return torch.where((expert_ids >= 0) & (expert_ids < local_experts), expert_ids, -1)
+
+
+def _capture_graph(
+    fn: Callable[[], object], device: torch.device
+) -> torch.cuda.CUDAGraph:
+    """Capture `fn` after one warmup run."""
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        fn()
+    stream.synchronize()
+    with torch.cuda.graph(graph, stream=stream):
+        fn()
+    return graph
+
+
+def _expected_output(
+    acts: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    """Expert e maps x to (e + 1) * x; a token sums its weighted experts."""
+    scale = ((ids + 1) * weights).sum(dim=1, keepdim=True)
+    return (acts * scale).to(acts.dtype)
+
+
+def _run_elastic_resize(
+    pgi: ProcessGroupInfo, ports: list[int], layout: Layout, graph_replay: bool
+) -> None:
+    # --- Setup ---
+    hidden, local_experts = 1024, 2
+    small, large = pgi.world_size // 2, pgi.world_size
+    sizes = (small, large, small)
+    # new_group is collective over the world, so every rank makes every group.
+    cpu_groups = [
+        torch.distributed.new_group(list(range(n)), backend="gloo") for n in sizes
+    ]
+    joining = pgi.rank >= small
+    world_size = large if joining else small
+    cache = NcclEPGroupCache(
+        *_phase_group(pgi, ports[int(joining)], cpu_groups[int(joining)]),
+        pynccl_comm=None,
+        max_num_ranks=large,
+        joining=joining,
+    )
+    handles = cache.get_or_create(
+        prefill=NcclEPGroupConfig(
+            algorithm="ll", layout=layout, max_tokens_per_rank=64
+        ),
+        decode=None,
+        num_experts=local_experts * world_size,
+        num_topk=2,
+        token_bytes=2 * hidden,
+    )
+    # Like vLLM's ranks, keep the adapter, and any graph, across resizes.
+    adapter = NcclEPPrepareAndFinalize(
+        handles,
+        activation_format=(
+            FusedMoEActivationFormat.BatchedExperts
+            if layout == "expert_major"
+            else FusedMoEActivationFormat.Standard
+        ),
+        num_dispatchers=cache.num_ranks,
+        num_local_experts=local_experts,
+        num_topk=2,
+        data_parallel_size=world_size,
+    )
+    first = pgi.rank * local_experts
+    layer_map = _layer_expert_map(world_size, first, local_experts, pgi.device)
+    tokens = torch.arange(8, device=pgi.device)
+    ids = torch.empty(8, 2, dtype=torch.int64, device=pgi.device)
+    weights = torch.tensor([0.25, 0.75], device=pgi.device).repeat(8, 1)
+    acts = (1 + tokens % 2).to(torch.bfloat16)[:, None].repeat(1, hidden)
+    output = torch.empty_like(acts)
+    graph: torch.cuda.CUDAGraph | None = None
+
+    def serve(experts: range) -> None:
+        nonlocal graph
+        # Route only to active slots; each partial product is exact in BF16.
+        routes = torch.stack([tokens + pgi.rank, tokens + pgi.rank + 1], dim=1)
+        ids.copy_(experts.start + routes % len(experts))
+        if graph_replay and graph is None:
+            # Capture before the first resize, as vLLM does at startup and warmup.
+            graph = _capture_graph(
+                lambda: _execute(adapter, acts, weights, ids, output, layer_map, first),
+                pgi.device,
+            )
+        if graph is None:
+            _execute(adapter, acts, weights, ids, output, layer_map, first)
+        else:
+            graph.replay()
+        expected = _expected_output(acts, ids, weights)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    def switch(survivor: bool, phase: int) -> None:
+        nonlocal layer_map
+        old_comm = cache.comm
+        cache.finish_resize()
+        if survivor:
+            old_comm.destroy()
+            # Like vLLM, a resize reallocates the layer's expert map. Clear the old
+            # one, as if its freed memory were reused under graphs still reading it.
+            layer_map.fill_(-1)
+            layer_map = _layer_expert_map(
+                sizes[phase], first, local_experts, pgi.device
+            )
+
+    # --- Phase 1: survivors serve; joining ranks warm up on their own slot ---
+    if joining:
+        serve(range(first, first + local_experts))
+    else:
+        serve(range(small * local_experts))
+        cache.prepare_resize(*_phase_group(pgi, ports[1], cpu_groups[1]))
+
+    # --- Phase 2: grow to all ranks ---
+    # Like vLLM, switch only once every joining rank has warmed up.
+    torch.distributed.barrier()
+    switch(not joining, 1)
+    serve(range(large * local_experts))
+
+    # --- Phase 3: joining ranks leave; survivors shrink back ---
+    if joining:
+        cache.leave()
+    else:
+        cache.prepare_resize(*_phase_group(pgi, ports[2], cpu_groups[2]))
+        switch(True, 2)
+        serve(range(small * local_experts))
+
+    # --- Teardown ---
+    if graph is not None:
+        torch.accelerator.synchronize(pgi.device)
+        graph.reset()
+    cache.destroy()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_nccl_ep(),
+    reason="Requires NCCL-EP on CUDA",
+)
+@pytest.mark.parametrize(
+    "num_ranks",
+    [
+        pytest.param(2, id="1to2"),
+        pytest.param(4, id="2to4", marks=multi_gpu_marks(num_gpus=4)),
+    ],
+)
+@pytest.mark.parametrize("layout", ["rank_major", "expert_major"])
+@pytest.mark.parametrize("graph_replay", [False, True], ids=["eager", "graph"])
+def test_nccl_ep_elastic_resize(num_ranks: int, layout: Layout, graph_replay: bool):
+    """Grow from half the ranks to all and shrink back; routes stay exact.
+
+    With graph replay, every rank replays the graph from its first step: within
+    one LSA team NCCL-EP keeps graphs valid across a resize, and the adapter's
+    expert map survives the layer's, which each resize reallocates.
+    """
+    import nccl.ep  # type: ignore[import-not-found]
+
+    if not hasattr(nccl.ep, "ElasticityMode"):
+        pytest.skip("Requires nccl-extensions with elastic NCCL-EP Groups")
+    parallel_launch(
+        num_ranks, _run_elastic_resize, get_open_ports_list(3), layout, graph_replay
+    )
+
+
+def _run_elastic_buffer_fits(
+    pgi: ProcessGroupInfo, ports: list[int], layout: Layout
+) -> None:
+    cpu_group = torch.distributed.new_group(list(range(pgi.world_size)), backend="gloo")
+    request = dict(
+        prefill=NcclEPGroupConfig(
+            algorithm="ll", layout=layout, max_tokens_per_rank=4096
+        ),
+        decode=None,
+        num_experts=4 * pgi.world_size,
+        token_bytes=2 * 2048,
+    )
+    # 32 is the largest top-k NCCL-EP accepts.
+    for port, num_topk in zip(ports, (1, 32)):
+        cache = NcclEPGroupCache(
+            *_phase_group(pgi, port, cpu_group), pynccl_comm=None, max_num_ranks=8
+        )
+        cache.get_or_create(num_topk=num_topk, **request)
+        if num_topk == 1:
+            with pytest.raises(ValueError, match="sized for top-k 1"):
+                cache.get_or_create(num_topk=2, **request)
+        cache.destroy()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_nccl_ep(),
+    reason="Requires NCCL-EP on CUDA",
+)
+@pytest.mark.parametrize("layout", ["rank_major", "expert_major"])
+def test_nccl_ep_elastic_buffer_fits_handles(layout: Layout):
+    """An elastic Group's explicit LL buffer fits the Handles it serves.
+
+    NCCL-EP's `init_handle` rejects a Handle whose layout does not fit, so this
+    fails if `_ll_rdma_buffer_bytes` falls behind the library: 8 slots, top-k 1
+    and the largest top-k, and a large capacity. A Group sized for top-k 1 then
+    refuses a larger top-k instead of failing in the library.
+    """
+    import nccl.ep  # type: ignore[import-not-found]
+
+    if not hasattr(nccl.ep, "ElasticityMode"):
+        pytest.skip("Requires nccl-extensions with elastic NCCL-EP Groups")
+    parallel_launch(2, _run_elastic_buffer_fits, get_open_ports_list(2), layout)
+
+
+def _run_elastic_managers(pgi: ProcessGroupInfo, ports: list[int]) -> None:
+    def config(**elastic) -> VllmConfig:
+        return VllmConfig(
+            parallel_config=ParallelConfig(
+                data_parallel_size=pgi.world_size,
+                data_parallel_size_local=pgi.world_size,
+                data_parallel_rank=pgi.rank,
+                enable_expert_parallel=True,
+                all2all_backend="nccl_ep",
+                distributed_executor_backend="mp",
+                **elastic,
+            ),
+            scheduler_config=SchedulerConfig(
+                max_model_len=64,
+                is_encoder_decoder=False,
+                max_num_batched_tokens=64,
+                max_num_seqs=64,
+            ),
+        )
+
+    with set_current_vllm_config(config()):
+        init_distributed_environment(world_size=1, rank=0, local_rank=pgi.local_rank)
+        initialize_model_parallel()
+    elastic = config(
+        enable_eplb=True,
+        eplb_config=EPLBConfig(use_async=False),
+        enable_elastic_ep=True,
+    )
+    request = dict(
+        prefill=NcclEPGroupConfig(
+            algorithm="ll", layout="rank_major", max_tokens_per_rank=64
+        ),
+        num_experts=2 * pgi.world_size,
+        num_topk=2,
+        token_bytes=2048,
+    )
+    try:
+        with set_current_vllm_config(elastic):
+            assert NcclEPAll2AllManager._elastic_cache is None
+            old = NcclEPAll2AllManager(
+                *_phase_group(
+                    pgi, ports[0], torch.distributed.new_group(backend="gloo")
+                )
+            )
+            handles = old.get_handle(request)
+            cache = NcclEPAll2AllManager._elastic_cache
+            assert cache is not None and old.max_num_ep_ranks == pgi.world_size
+            # Like vLLM at a resize: a manager for the next EP group.
+            new = NcclEPAll2AllManager(
+                *_phase_group(
+                    pgi, ports[1], torch.distributed.new_group(backend="gloo")
+                )
+            )
+            assert new._group_cache is cache
+            new.stage_ep_size()
+            new.commit_ep_size()
+            staged = new.get_handle(request)
+            assert staged.prefill == handles.prefill
+            assert staged.expert_map is handles.expert_map
+            # The replaced manager destroys only its own communicator.
+            old.destroy()
+            assert NcclEPAll2AllManager._elastic_cache is cache
+            new.destroy()
+            assert NcclEPAll2AllManager._elastic_cache is None
+    finally:
+        destroy_model_parallel()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_nccl_ep(),
+    reason="Requires NCCL-EP on CUDA",
+)
+def test_nccl_ep_elastic_managers_share_cache():
+    """Elastic EP managers, recreated for each EP group, share one Group cache.
+
+    The new manager stages and commits a resize on it, the replaced one then
+    destroys only its own communicator, and the last one releases the cache.
+    """
+    import nccl.ep  # type: ignore[import-not-found]
+
+    if not hasattr(nccl.ep, "ElasticityMode"):
+        pytest.skip("Requires nccl-extensions with elastic NCCL-EP Groups")
+    parallel_launch(2, _run_elastic_managers, get_open_ports_list(2))
 
 
 @multi_gpu_test(num_gpus=2)

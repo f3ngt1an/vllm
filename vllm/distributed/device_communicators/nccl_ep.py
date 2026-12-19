@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -32,6 +33,51 @@ _GroupKey = tuple[str, str, int, int, int, int]
 _HandleKey = tuple[_GroupKey, int, int]
 
 
+def _ll_rdma_buffer_bytes(
+    *,
+    max_tokens_per_rank: int,
+    token_bytes: int,
+    num_ranks: int,
+    num_experts: int,
+    num_topk: int,
+    layout: Layout,
+) -> int:
+    """Bytes an LL Group's RDMA buffer needs for one handle layout.
+
+    Elastic Groups need their LL communication buffer, which NCCL-EP calls the
+    RDMA buffer, sized once for every slot: its address must not change across
+    resizes. Within one LSA team peers reach it over NVLink, and other teams
+    over GIN. This only computes the size; NCCL-EP allocates it with the Group.
+    The size mirrors NCCL-EP's `LowLatencyLayout` and `lamport_region_shape`
+    until NCCL-EP exposes it.
+    """
+
+    def align(size: int, alignment: int) -> int:
+        return -(-size // alignment) * alignment
+
+    # Dispatch sends the rank-major header (8 bytes per top-k entry) for
+    # either layout; combine slots hold 2-byte elements and their metadata.
+    dispatch_msg = align(4 + 8 * num_topk, 16) + token_bytes
+    hidden = token_bytes // 2
+    combine_msg = align(2 * hidden + hidden // 128 * 4, 16)
+    combine_send_slots = num_ranks if layout == "rank_major" else num_experts
+    payload = max(
+        (1 + num_ranks) * max_tokens_per_rank * dispatch_msg,
+        (combine_send_slots + num_topk) * max_tokens_per_rank * combine_msg,
+    )
+    signals = align(4 * (num_experts + 2 * num_ranks), 128)
+    size = 2 * (payload + signals)
+    if os.environ.get("NCCL_EP_COMBINE_LSA", "").lower() == "lamport":
+        segment = align(max_tokens_per_rank * combine_msg * num_topk, 256)
+        size += align(4 * num_ranks, 256) + 2 * segment + 255
+    return align(size, 128)
+
+
+def _one_lsa_team(comm: Communicator) -> bool:
+    # n_lsa_teams fails when libnccl is older than nccl4py's bindings.
+    return comm.team_lsa.n_ranks == comm.nranks
+
+
 @dataclass(frozen=True)
 class NcclEPGroup:
     """A shared native Group and the layout and capacities it serves."""
@@ -41,6 +87,8 @@ class NcclEPGroup:
     layout: Layout
     max_tokens_per_rank: int
     recv_capacity: int
+    # An elastic Group's buffer is sized at creation for at most this top-k.
+    max_num_topk: int | None = None
 
     @property
     def combine_applies_router_weights(self) -> bool:
@@ -64,6 +112,8 @@ class NcclEPGroup:
 class NcclEPHandles:
     prefill: tuple[NcclEPHandle, ...]
     decode: tuple[NcclEPHandle, ...] = ()
+    # Local weight index of each Group slot's expert, -1 for other ranks' slots.
+    expert_map: torch.Tensor | None = None
 
 
 class NcclEPHandle:
@@ -246,15 +296,32 @@ class NcclEPGroupCache:
         tcp_store_group: StatelessProcessGroup | None,
         *,
         pynccl_comm: PyNcclCommunicator | None,
+        max_num_ranks: int | None = None,
+        joining: bool = False,
     ) -> None:
+        """Set `max_num_ranks` for elastic Groups; `joining` for a new rank."""
         self._cpu_group = cpu_group
         self._tcp_store_group = tcp_store_group
+        self._rank = cpu_group.rank()
         self._world_size = cpu_group.size()
         self._pynccl_comm = pynccl_comm
+        self._max_num_ranks = max_num_ranks
+        self._joining = joining
         self._comm: Communicator | None = None
+        self._next_comm: Communicator | None = None
         self._owns_comm = True
         self._groups: dict[_GroupKey, NcclEPGroup] = {}
         self._handles: dict[_HandleKey, NcclEPHandle] = {}
+        self._expert_maps: dict[int, torch.Tensor] = {}
+
+    @property
+    def comm(self) -> Communicator | None:
+        return self._comm
+
+    @property
+    def num_ranks(self) -> int:
+        """Ranks the Groups are sized for: every slot of elastic Groups."""
+        return self._max_num_ranks or self._world_size
 
     def _get_pynccl_comm_ptr(self) -> int | None:
         from nccl import core as nccl_core  # type: ignore[import-not-found]
@@ -273,9 +340,42 @@ class NcclEPGroupCache:
             return None
         return pynccl_comm.comm.value
 
+    def _init_elastic_communicator(
+        self, cpu_group: dist.ProcessGroup, store_group: StatelessProcessGroup | None
+    ) -> Communicator:
+        """Create an NCCL-EP-owned communicator over an elastic EP group.
+
+        Rank 0 always stays across a resize and also says whether the current
+        communicator is one LSA team, so every rank refuses a transport-class
+        change, which would invalidate survivor CUDA graphs, before setup.
+        """
+        from nccl import core as nccl_core  # type: ignore[import-not-found]
+
+        assert store_group is not None, "Elastic EP groups are stateless."
+        rank, key = cpu_group.rank(), "nccl_ep/communicator"
+        if rank == 0:
+            one_team = None if self._comm is None else _one_lsa_team(self._comm)
+            unique_id = bytes(nccl_core.get_unique_id()).hex()
+            store_group.store.set(key, json.dumps([unique_id, one_team]))
+        unique_id, one_team = json.loads(store_group.store.get(key))
+        comm = nccl_core.Communicator.init(
+            nranks=cpu_group.size(),
+            rank=rank,
+            unique_id=nccl_core.UniqueId.from_bytes(bytes.fromhex(unique_id)),
+        )
+        if one_team is not None and one_team != _one_lsa_team(comm):
+            raise NotImplementedError(
+                "Elastic NCCL-EP cannot resize between one LSA team and several."
+            )
+        return comm
+
     def _init_communicator(self) -> Communicator:
         from nccl import core as nccl_core  # type: ignore[import-not-found]
 
+        if self._max_num_ranks is not None:
+            return self._init_elastic_communicator(
+                self._cpu_group, self._tcp_store_group
+            )
         ptr = self._get_pynccl_comm_ptr()
         # Every rank must use the same communicator for collective group creation.
         if self._tcp_store_group is not None:
@@ -320,10 +420,13 @@ class NcclEPGroupCache:
         if max_tokens_per_rank <= 0:
             raise ValueError("NCCL-EP requires a positive dispatch token capacity.")
 
-        recv_capacity = self._world_size * max_tokens_per_rank
+        # An elastic Group spans every slot, each with this rank's expert count.
+        num_ranks = self.num_ranks
+        num_experts = num_experts // self._world_size * num_ranks
+        recv_capacity = num_ranks * max_tokens_per_rank
         if (algorithm, layout) == ("ht", "expert_major"):
             # HT/EM uses one receive row per local expert hit by a token.
-            recv_capacity *= min(num_topk, num_experts // self._world_size)
+            recv_capacity *= min(num_topk, num_experts // num_ranks)
 
         key = (
             algorithm,
@@ -336,6 +439,38 @@ class NcclEPGroupCache:
         if key not in self._groups:
             if self._comm is None:
                 self._comm = self._init_communicator()
+            rdma_buffer_size = (
+                None
+                if self._max_num_ranks is None
+                else _ll_rdma_buffer_bytes(
+                    max_tokens_per_rank=max_tokens_per_rank,
+                    token_bytes=token_bytes,
+                    num_ranks=num_ranks,
+                    num_experts=num_experts,
+                    num_topk=num_topk,
+                    layout=layout,
+                )
+            )
+            if rdma_buffer_size is not None:
+                logger.info_once(
+                    "Elastic NCCL-EP %s Group: %.1f MiB LL buffer for %d ranks, "
+                    "%d tokens per rank",
+                    layout,
+                    rdma_buffer_size / 2**20,
+                    num_ranks,
+                    max_tokens_per_rank,
+                )
+            elastic = (
+                {}
+                if rdma_buffer_size is None
+                else dict(
+                    elasticity_mode=nccl_ep.ElasticityMode.ON,
+                    max_num_ranks=num_ranks,
+                    enable_mask=True,
+                    num_topk=num_topk,
+                    rdma_buffer_size=rdma_buffer_size,
+                )
+            )
             native_config = nccl_ep.GroupConfig(
                 algorithm=(
                     nccl_ep.Algorithm.HIGH_THROUGHPUT
@@ -346,15 +481,25 @@ class NcclEPGroupCache:
                 max_dispatch_tokens_per_rank=max_tokens_per_rank,
                 max_recv_tokens_per_rank=recv_capacity if algorithm == "ht" else 0,
                 max_token_bytes=token_bytes,
+                **elastic,
             )
+            # A joining rank's Groups pair with the survivors' prepare_resize.
+            create = nccl_ep.Group.join if self._joining else nccl_ep.Group.create
             self._groups[key] = NcclEPGroup(
-                native_group=nccl_ep.Group.create(self._comm, native_config),
+                native_group=create(self._comm, native_config),
                 algorithm=algorithm,
                 layout=layout,
                 max_tokens_per_rank=max_tokens_per_rank,
                 recv_capacity=recv_capacity,
+                max_num_topk=None if rdma_buffer_size is None else num_topk,
             )
-        return key, self._groups[key]
+        group = self._groups[key]
+        if group.max_num_topk is not None and num_topk > group.max_num_topk:
+            raise ValueError(
+                f"An elastic NCCL-EP Group sized for top-k {group.max_num_topk} "
+                f"cannot serve top-k {num_topk}."
+            )
+        return key, group
 
     def get_or_create(
         self,
@@ -423,7 +568,61 @@ class NcclEPGroupCache:
             self._handles.update(created)
             cleanup.pop_all()
 
-        return NcclEPHandles(prefill=prefill_handles, decode=decode_handles)
+        return NcclEPHandles(
+            prefill=prefill_handles,
+            decode=decode_handles,
+            expert_map=self._get_expert_map(num_experts // self._world_size),
+        )
+
+    def _get_expert_map(self, num_local_experts: int) -> torch.Tensor:
+        # Shared like the Handles, so CUDA graphs that read it outlive adapter
+        # rebuilds and the layer's own map, which elastic EP reallocates.
+        expert_map = self._expert_maps.get(num_local_experts)
+        if expert_map is None:
+            local = torch.arange(
+                self.num_ranks * num_local_experts,
+                dtype=torch.int32,
+                device=torch.accelerator.current_accelerator(),
+            )
+            local -= self._rank * num_local_experts
+            expert_map = torch.where(
+                (local >= 0) & (local < num_local_experts), local, -1
+            )
+            self._expert_maps[num_local_experts] = expert_map
+        return expert_map
+
+    def prepare_resize(
+        self, cpu_group: dist.ProcessGroup, store_group: StatelessProcessGroup | None
+    ) -> Communicator:
+        """Set up every Group on the next EP group while serving continues."""
+        assert self._comm is not None and self._next_comm is None
+        self._next_comm = self._init_elastic_communicator(cpu_group, store_group)
+        for group in self._groups.values():
+            group.native_group.prepare_resize(self._next_comm)
+        return self._next_comm
+
+    def finish_resize(self) -> None:
+        """Switch every Group to the prepared EP group, or admit a joining rank."""
+        stream = self._drain()
+        for group in self._groups.values():
+            group.native_group.finish_resize(stream=stream)
+        if self._next_comm is not None:
+            self._comm, self._next_comm = self._next_comm, None
+            self._world_size = self._comm.nranks
+        self._joining = False
+
+    def leave(self) -> None:
+        """Retire every Group on a rank that the next EP group excludes."""
+        stream = self._drain()
+        for group in self._groups.values():
+            group.native_group.leave(stream=stream)
+
+    def _drain(self) -> int:
+        # The switch requires every operation on the Groups to have finished.
+        for handle in self._handles.values():
+            handle.complete()
+        torch.accelerator.synchronize()
+        return torch.cuda.current_stream().cuda_stream
 
     def max_sms_used(self) -> int | None:
         # LL runs DBO on the compute stream; HT overlaps on the comm stream.
@@ -447,6 +646,11 @@ class NcclEPGroupCache:
         for group in reversed(self._groups.values()):
             group.native_group.destroy()
         self._groups.clear()
+        self._expert_maps.clear()
+        if self._next_comm is not None:
+            # A staged resize that never finished.
+            self._next_comm.destroy()
+        self._next_comm = None
         if self._comm is not None and self._owns_comm:
             self._comm.destroy()
         self._comm = None

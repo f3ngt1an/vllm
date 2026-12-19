@@ -367,7 +367,7 @@ def maybe_make_prepare_finalize(
         prepare_finalize = NcclEPPrepareAndFinalize(
             handles,
             activation_format=moe.activation_format,
-            num_dispatchers=num_dispatchers,
+            num_dispatchers=all2all_manager.max_num_ep_ranks,
             num_local_experts=moe.num_local_experts,
             num_topk=moe.experts_per_token,
             enable_dbo=parallel_config.enable_dbo,

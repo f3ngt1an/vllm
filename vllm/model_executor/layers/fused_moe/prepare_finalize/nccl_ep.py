@@ -265,6 +265,11 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     device=global_to_physical.device,
                 )
                 self.dispatched_expert_map = physical_to_local
+        elif not activation_format.is_batched:
+            # Dispatch returns IDs over every Group slot. Map them through the
+            # Handles' map, not the layer's, which elastic EP reallocates under
+            # the CUDA graphs of staying ranks.
+            self.dispatched_expert_map = handles.expert_map
 
         self._prefill_handle_states = tuple(
             _HandleState(handle) for handle in handles.prefill
