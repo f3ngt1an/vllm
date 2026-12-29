@@ -107,7 +107,10 @@ def shard_rows(num_reqs: int, num_shards: int) -> np.ndarray:
 
 @triton.jit(
     do_not_specialize=[
-        "num_reqs", "local_logits_start", "max_num_reqs_per_rank", "block_rows"
+        "num_reqs",
+        "local_logits_start",
+        "max_num_reqs_per_rank",
+        "block_rows",
     ]
 )
 def _build_shard_plan_kernel(

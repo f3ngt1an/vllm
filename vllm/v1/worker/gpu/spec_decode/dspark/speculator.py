@@ -139,6 +139,7 @@ class DSparkSpeculator(DFlashSpeculator):
             return
 
         self._sharded_sequential_comm = comm
+        assert lm_head is not None
         reserve_vocab_shard_exchange(
             cdiv(self.max_num_reqs, tp_size) * self.num_speculative_steps,
             lm_head.num_embeddings_per_partition,
