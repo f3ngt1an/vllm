@@ -135,10 +135,12 @@ class nccl_symm_mem_context:
         self,
         pynccl_comm: PyNcclCommunicator,
         disabled: bool = False,
+        force: bool = False,
     ):
+        # `force`: for callers with their own opt-in, VLLM_USE_NCCL_SYMM_MEM aside.
         self.disabled = (
             disabled
-            or not is_symmetric_memory_enabled()
+            or not (force or is_symmetric_memory_enabled())
             or pynccl_comm.world_size == 1
             or not current_platform.is_cuda()
             or get_nccl_mem_pool() is None

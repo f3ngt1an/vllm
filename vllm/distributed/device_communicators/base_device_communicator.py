@@ -366,6 +366,11 @@ class DeviceCommunicatorBase:
     ) -> torch.Tensor | None:
         return None
 
+    def symm_mem_all_to_all(self, input_: torch.Tensor) -> torch.Tensor | None:
+        """All-to-all of equal dim-0 blocks without per-peer point-to-point
+        buffers, or None where unsupported."""
+        return None
+
     def all_to_all_single(
         self,
         input_: torch.Tensor,

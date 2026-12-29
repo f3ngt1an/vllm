@@ -87,6 +87,47 @@ class ncclCommProperties(ctypes.Structure):
     ]
 
 
+# Mirror of NCCL's append-only ncclCollConfig_t as of v2.31.0 (64 bytes), the
+# per-call config of the nccl*Config entry points. NCCL >= 2.32 appends fields
+# and keeps their defaults when the caller's struct is this smaller prefix.
+NCCL_COLL_CONFIG_LAYOUT_VERSION = 23100  # NCCL_VERSION(2, 31, 0)
+NCCL_API_MAGIC = 0xCAFEBEEF
+NCCL_CONFIG_UNDEF_INT = -(2**31)
+NCCL_CTA_POLICY_ZERO = 0x02
+
+
+class ncclCollConfig(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_size_t),
+        ("magic", ctypes.c_uint),
+        ("version", ctypes.c_uint),
+        ("ext", ctypes.c_void_p),
+        ("minCTAs", ctypes.c_int),
+        ("maxCTAs", ctypes.c_int),
+        ("nvlsCTAs", ctypes.c_int),
+        ("cgaClusterSize", ctypes.c_int),
+        ("algSelection", ctypes.c_char_p),
+        ("forceAlgSelection", ctypes.c_int),
+        ("CTAPolicy", ctypes.c_int),
+        ("userProfilerTag", ctypes.c_uint64),
+    ]
+
+    @classmethod
+    def with_cta_policy(cls, cta_policy: int) -> "ncclCollConfig":
+        undef = NCCL_CONFIG_UNDEF_INT
+        return cls(
+            size=ctypes.sizeof(cls),
+            magic=NCCL_API_MAGIC,
+            version=NCCL_COLL_CONFIG_LAYOUT_VERSION,
+            minCTAs=undef,
+            maxCTAs=undef,
+            nvlsCTAs=undef,
+            cgaClusterSize=undef,
+            forceAlgSelection=1,
+            CTAPolicy=cta_policy,
+        )
+
+
 cudaStream_t = ctypes.c_void_p
 buffer_type = ctypes.c_void_p
 
@@ -365,6 +406,23 @@ class NCCLLibrary:
             ncclResult_t,
             [ncclComm_t, ctypes.POINTER(ncclCommProperties)],
         ),
+        # ncclResult_t ncclAlltoAllConfig(
+        #   const void* sendbuff, void* recvbuff, size_t count,
+        #   ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream,
+        #   const ncclCollConfig_t* config);
+        Function(
+            "ncclAlltoAllConfig",
+            ncclResult_t,
+            [
+                buffer_type,
+                buffer_type,
+                ctypes.c_size_t,
+                ncclDataType_t,
+                ncclComm_t,
+                cudaStream_t,
+                ctypes.POINTER(ncclCollConfig),
+            ],
+        ),
     ]
 
     # class attribute to store the mapping from the path to the library
@@ -425,6 +483,9 @@ class NCCLLibrary:
                             continue
                     elif func.name == "ncclCommQueryProperties":
                         # Optional on NCCL versions older than 2.29.
+                        continue
+                    elif func.name == "ncclAlltoAllConfig":
+                        # Optional on NCCL versions older than 2.31 and RCCL.
                         continue
                     elif func.name == "ncclGetLastError":
                         # Only used to enrich error messages.
@@ -658,6 +719,22 @@ class NCCLLibrary:
 
     def ncclCommWindowDeregister(self, comm: ncclComm_t, window: ncclWindow_t) -> None:
         self.NCCL_CHECK(self._funcs["ncclCommWindowDeregister"](comm, window))
+
+    def ncclAlltoAllConfig(
+        self,
+        sendbuff: buffer_type,
+        recvbuff: buffer_type,
+        count: int,
+        datatype: int,
+        comm: ncclComm_t,
+        stream: cudaStream_t,
+        config: ncclCollConfig,
+    ) -> None:
+        self.NCCL_CHECK(
+            self._funcs["ncclAlltoAllConfig"](
+                sendbuff, recvbuff, count, datatype, comm, stream, ctypes.byref(config)
+            )
+        )
 
 
 __all__ = [

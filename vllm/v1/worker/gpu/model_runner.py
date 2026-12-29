@@ -1150,6 +1150,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @torch.inference_mode()
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
         assert self.sampler is not None
+        if self.batch_sharder is not None:
+            self.batch_sharder.reserve_exchange(
+                self.model, hidden_states, self.max_num_tokens
+            )
         if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
             return
         num_reqs = hidden_states.shape[0]

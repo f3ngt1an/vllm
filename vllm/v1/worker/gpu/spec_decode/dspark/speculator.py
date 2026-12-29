@@ -42,6 +42,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
+    reserve_vocab_shard_exchange,
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -138,6 +139,11 @@ class DSparkSpeculator(DFlashSpeculator):
             return
 
         self._sharded_sequential_comm = comm
+        reserve_vocab_shard_exchange(
+            cdiv(self.max_num_reqs, tp_size) * self.num_speculative_steps,
+            lm_head.num_embeddings_per_partition,
+            self.model.logits_processor.head_dtype or self.dtype,
+        )
         logger.info(
             "DSpark sequential sampling is batch-sharded across %d TP ranks.",
             tp_size,

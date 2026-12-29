@@ -9,10 +9,12 @@ import torch
 import torch.distributed
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -37,7 +39,8 @@ class BatchShardMetadata:
     """
 
     tp_size: int
-    # Per-owner-rank logits counts (all-to-all send splits).
+    # Per-owner-rank logits counts, padded to the largest when the exchange is
+    # symmetric (all-to-all send splits).
     num_logits_per_rank: list[int]
     num_local_logits: int
     num_local_reqs: int
@@ -103,7 +106,9 @@ def shard_rows(num_reqs: int, num_shards: int) -> np.ndarray:
 
 
 @triton.jit(
-    do_not_specialize=["num_reqs", "local_logits_start", "max_num_reqs_per_rank"]
+    do_not_specialize=[
+        "num_reqs", "local_logits_start", "max_num_reqs_per_rank", "block_rows"
+    ]
 )
 def _build_shard_plan_kernel(
     idx_mapping_ptr,
@@ -122,6 +127,7 @@ def _build_shard_plan_kernel(
     num_reqs,
     local_logits_start,
     max_num_reqs_per_rank,
+    block_rows,
     TP_SIZE: tl.constexpr,
     TP_RANK: tl.constexpr,
     PADDED_NUM_REQS: tl.constexpr,
@@ -150,15 +156,18 @@ def _build_shard_plan_kernel(
     ) - tl.load(cu_num_logits_ptr + req_block, mask=req_mask, other=0)
 
     # Owner-sorted layout is rank 0's requests in batch order, then rank 1's,
-    # etc, so a request's starting offset can be derived from counting.
+    # etc, each rank's block padded to block_rows rows if that is nonzero, so a
+    # request's starting offset can be derived from counting.
     lower = (owners < owner) & req_mask
     earlier = (owners == owner) & (req_block < req_idx) & req_mask
 
     # Compute the logits row offset for the current request in the sorted
     # batch.
-    req_logits_start = tl.sum(tl.where(lower, num_logits_per_req, 0)) + tl.sum(
-        tl.where(earlier, num_logits_per_req, 0)
-    )
+    if block_rows > 0:
+        req_logits_start = owner * block_rows
+    else:
+        req_logits_start = tl.sum(tl.where(lower, num_logits_per_req, 0))
+    req_logits_start += tl.sum(tl.where(earlier, num_logits_per_req, 0))
 
     # Copy the current request logit indices into the sorted batch.
     query_start = tl.load(query_start_loc_ptr + req_idx + 1) - num_logits
@@ -223,9 +232,28 @@ class BatchSharder:
         self.device = device
         self.adaptive_verification_enabled = adaptive_verification_enabled
         self.draft_logits = draft_logits
+        # Most requests one rank can own: a sharded draft logits cache may put
+        # them all on one rank; otherwise owners are round-robin.
+        self._max_num_reqs_per_rank = cdiv(max_num_reqs, self.tp_size)
+        if draft_logits is not None and draft_logits.row_mapping is not None:
+            self._max_num_reqs_per_rank = max_num_reqs
+        self._max_num_logits_per_req = max_num_logits_per_req
+        # Equal per-rank blocks for the symmetric all-to-all, once reserved.
+        self.pad_blocks = False
         self._padded_num_reqs = triton.next_power_of_2(max_num_reqs)
         self._padded_num_logits_per_req = triton.next_power_of_2(max_num_logits_per_req)
         self._num_warps = max(1, min(8, self._padded_num_reqs // 128))
+
+    def reserve_exchange(
+        self, model: nn.Module, hidden_states: torch.Tensor, max_num_tokens: int
+    ) -> None:
+        """Reserve the symmetric exchange's buffers at their largest size."""
+        if envs.VLLM_NCCL_SYMM_ALL_TO_ALL:
+            logits = model.compute_logits_local(hidden_states[:1])
+            rows = self._max_num_reqs_per_rank * self._max_num_logits_per_req
+            self.pad_blocks = reserve_vocab_shard_exchange(
+                min(rows, max_num_tokens), logits.shape[-1], logits.dtype
+            )
 
     def shard_sampler_inputs(
         self,
@@ -279,6 +307,10 @@ class BatchSharder:
             req_owner_np, weights=num_logits_per_req_np, minlength=tp_size
         ).astype(np.int64)
         num_local_logits = int(num_logits_per_rank_np[tp_rank])
+        block_rows = int(num_logits_per_rank_np.max()) if self.pad_blocks else 0
+        if block_rows:
+            num_logits_per_rank_np[:] = block_rows
+            num_logits = tp_size * block_rows
         local_logits_start = int(num_logits_per_rank_np[:tp_rank].sum())
         local_cu_num_logits_np = np.zeros(num_local_reqs + 1, dtype=np.int32)
         np.cumsum(
@@ -289,8 +321,8 @@ class BatchSharder:
             torch.from_numpy(local_req_indices_np)
         ]
 
-        # Shard the input batch GPU tensors.
-        sorted_logits_indices = torch.empty(
+        # Shard the input batch GPU tensors. Padding rows gather token 0.
+        sorted_logits_indices = (torch.zeros if block_rows else torch.empty)(
             num_logits, dtype=torch.int64, device=self.device
         )
         gathered_src_indices = torch.empty(
@@ -326,6 +358,7 @@ class BatchSharder:
                 num_reqs,
                 local_logits_start,
                 max_num_reqs_per_rank,
+                block_rows,
                 TP_SIZE=tp_size,
                 TP_RANK=tp_rank,
                 PADDED_NUM_REQS=self._padded_num_reqs,
@@ -394,6 +427,13 @@ def all_to_all_vocab_shards(
 
     """
     tp_size = len(send_splits)
+    comm = get_tp_group().device_communicator
+    if comm is not None and send_splits.count(send_splits[0]) == tp_size:
+        # Equal splits: the symmetric path, if enabled, with no P2P buffers.
+        symm_recv = comm.symm_mem_all_to_all(logits_shard)
+        if symm_recv is not None:
+            blocks = symm_recv.view(tp_size, send_splits[0], -1)[:, :num_local_rows]
+            return blocks.permute(1, 0, 2).reshape(num_local_rows, -1)
     recv = logits_shard.new_empty(tp_size * num_local_rows, logits_shard.shape[-1])
     recv_splits = [num_local_rows] * tp_size
     pynccl_comm = get_tp_pynccl_comm()
@@ -417,6 +457,25 @@ def all_to_all_vocab_shards(
         .permute(1, 0, 2)
         .reshape(num_local_rows, tp_size * shard_width)
     )
+
+
+def reserve_vocab_shard_exchange(
+    rows_per_rank: int, shard_width: int, dtype: torch.dtype
+) -> bool:
+    """Run the symmetric exchange once at `rows_per_rank` rows per rank, so its
+    registered buffers exist before KV cache sizing and CUDA graph capture.
+    Returns whether the symmetric exchange is enabled."""
+    tp_group = get_tp_group()
+    comm = tp_group.device_communicator
+    if not envs.VLLM_NCCL_SYMM_ALL_TO_ALL or comm is None:
+        return False
+    dummy = torch.empty(
+        tp_group.world_size * rows_per_rank,
+        shard_width,
+        dtype=dtype,
+        device=tp_group.device,
+    )
+    return comm.symm_mem_all_to_all(dummy) is not None
 
 
 def _shard_grammar_output(

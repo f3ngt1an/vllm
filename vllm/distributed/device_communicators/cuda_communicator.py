@@ -5,7 +5,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 
 import torch
-from torch.distributed import ProcessGroup
+from torch.distributed import ProcessGroup, ReduceOp
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
@@ -28,6 +28,10 @@ from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+
+# Per-peer bytes below which symm_mem_all_to_all() is latency-bound and
+# all-gathers instead of running on copy engines.
+_SYMM_ALL_TO_ALL_MIN_PEER_BYTES = 768 * 1024
 
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
 # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
@@ -109,6 +113,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             uses_nccl_symm_mem_backend,
         )
 
+        # Decided on the first symm_mem_all_to_all() call.
+        self._symm_all_to_all: bool | None = None
         # Created by symm_mem_all_gather(), which routes all_gather through it.
         self.symm_mem_gather: SymmMemAllGather | None = None
         self._all_gather_via_symm_mem = False
@@ -791,6 +797,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         shape: tuple[int, ...],
         dtype: torch.dtype,
         device: torch.device,
+        force: bool = False,
     ) -> torch.Tensor:
         """Persistent, pre-registered NCCL symmetric-memory scratch buffer.
 
@@ -824,7 +831,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             capacity = (
                 requested_rows if buf is None else max(requested_rows, 2 * buf.shape[0])
             )
-            with nccl_symm_mem_context(pynccl_comm):
+            with nccl_symm_mem_context(pynccl_comm, force=force):
                 new_buf = torch.empty(
                     (capacity, *shape[1:]), dtype=dtype, device=device
                 )
@@ -871,6 +878,59 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
         pynccl_comm.reduce_scatter(output, symm_input)
         return output.clone() if scratch_output else output
+
+    def symm_mem_all_to_all(self, input_: torch.Tensor) -> torch.Tensor | None:
+        """All-to-all of equal dim-0 blocks that allocates no per-peer NCCL
+        point-to-point buffers, or None unless VLLM_NCCL_SYMM_ALL_TO_ALL is set
+        and every rank supports it. Large exchanges run on copy engines over
+        registered buffers, whose first use must precede CUDA graph capture.
+        """
+        if not self._symm_all_to_all_enabled():
+            return None
+        pynccl_comm = self.pynccl_comm
+        assert pynccl_comm is not None
+        input_ = input_.contiguous()
+        if input_.nbytes < _SYMM_ALL_TO_ALL_MIN_PEER_BYTES * self.world_size:
+            # Latency-bound: an all-gather beats the copy engines' fixed cost.
+            gathered = input_.new_empty((self.world_size, *input_.shape))
+            pynccl_comm.all_gather(gathered, input_)
+            blocks = gathered.view(self.world_size, self.world_size, -1)
+            return blocks[:, self.rank_in_group].reshape(input_.shape)
+        shape = tuple(input_.shape)
+        send = self._get_symm_scratch(
+            "a2a_in", shape, input_.dtype, input_.device, force=True
+        )
+        recv = self._get_symm_scratch(
+            "a2a_out", shape, input_.dtype, input_.device, force=True
+        )
+        send.copy_(input_)
+        pynccl_comm.all_to_all_zero_sm(recv, send)
+        return recv.clone()
+
+    def _symm_all_to_all_enabled(self) -> bool:
+        if self._symm_all_to_all is None:
+            from vllm.distributed.device_communicators.pynccl_allocator import (
+                get_nccl_mem_pool,
+            )
+
+            pynccl_comm = self.pynccl_comm
+            enabled = False
+            if (
+                envs.VLLM_NCCL_SYMM_ALL_TO_ALL
+                and pynccl_comm is not None
+                and not pynccl_comm.disabled
+            ):
+                assert not torch.cuda.is_current_stream_capturing()
+                supported = pynccl_comm.nccl.has_symbol("ncclAlltoAllConfig") and (
+                    get_nccl_mem_pool() is not None
+                )
+                # Every rank must take the same path: the two use different
+                # collectives.
+                flag = torch.tensor([supported], dtype=torch.int32, device=self.device)
+                pynccl_comm.all_reduce(flag, flag, op=ReduceOp.MIN)
+                enabled = bool(flag.item())
+            self._symm_all_to_all = enabled
+        return self._symm_all_to_all
 
     def get_symmetric_memory_buffer(
         self,

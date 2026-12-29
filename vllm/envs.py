@@ -336,6 +336,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE: bool = True
     VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING: bool = True
     VLLM_USE_NCCL_SYMM_MEM: bool = False
+    VLLM_NCCL_SYMM_ALL_TO_ALL: bool = False
     VLLM_NCCL_INCLUDE_PATH: str | None = None
     VLLM_GC_DEBUG: str = ""
     VLLM_DEBUG_WORKSPACE: bool = False
@@ -2364,6 +2365,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Flag to enable NCCL symmetric memory allocation and registration
     "VLLM_USE_NCCL_SYMM_MEM": lambda: bool(
         int(os.getenv("VLLM_USE_NCCL_SYMM_MEM", "0"))
+    ),
+    # Run the batch-sharded sampling exchanges (target and DSpark draft)
+    # through NCCL symmetric memory on copy engines (zero-SM), avoiding NCCL's
+    # per-peer point-to-point buffers. Independent of VLLM_USE_NCCL_SYMM_MEM.
+    # Needs NCCL >= 2.31; without CUDA driver >= 12.5 or a single NVLink
+    # domain, NCCL runs it as send/recv.
+    "VLLM_NCCL_SYMM_ALL_TO_ALL": lambda: bool(
+        int(os.getenv("VLLM_NCCL_SYMM_ALL_TO_ALL", "0"))
     ),
     # NCCL header path
     "VLLM_NCCL_INCLUDE_PATH": lambda: os.environ.get("VLLM_NCCL_INCLUDE_PATH", None),

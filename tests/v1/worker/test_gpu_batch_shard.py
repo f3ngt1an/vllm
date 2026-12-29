@@ -115,6 +115,7 @@ def _shard_all_ranks(
     tp_size: int,
     adaptive_verification_enabled: bool = False,
     owners_np: np.ndarray | None = None,
+    pad_blocks: bool = False,
 ):
     """Simulate every TP rank by faking get_tp_group() per BatchSharder.
 
@@ -125,9 +126,11 @@ def _shard_all_ranks(
     if owners_np is not None:
         owners_np = owners_np.astype(np.int32)
         owners = torch.from_numpy(owners_np).to(DEVICE)
-        # BatchSharder reads only the owner table of a sharded cache.
+        # BatchSharder reads only the owner table of a sharded cache, and
+        # whether it is sharded (a row mapping).
         draft_logits = SimpleNamespace(
-            owners_of=lambda idx_mapping_np: (owners_np[idx_mapping_np], owners)
+            owners_of=lambda idx_mapping_np: (owners_np[idx_mapping_np], owners),
+            row_mapping=owners,
         )
     results = []
     for rank in range(tp_size):
@@ -140,6 +143,8 @@ def _shard_all_ranks(
                 adaptive_verification_enabled=adaptive_verification_enabled,
                 draft_logits=draft_logits,
             )
+        # As after reserving the symmetric exchange.
+        sharder.pad_blocks = pad_blocks
         local_batch, sorted_logits_indices, _, metadata = sharder.shard_sampler_inputs(
             batch, None
         )
@@ -295,10 +300,15 @@ def test_local_batch_partition(tp_size: int, seed: int):
 
 @requires_gpu
 @pytest.mark.parametrize("tp_size", [2, 4])
-def test_all_to_all_reassembly_simulated(tp_size: int):
+@pytest.mark.parametrize("pad_blocks", [False, True])
+@pytest.mark.parametrize("owner_table", [False, True])
+def test_all_to_all_reassembly_simulated(
+    tp_size: int, pad_blocks: bool, owner_table: bool
+):
     """Vocab shards computed from owner-sorted hidden states and routed
     through the simulated all-to-all reassemble into exactly the full-vocab
-    logits of each rank's owned rows."""
+    logits of each rank's owned rows, also with every rank's block padded to
+    equal size (the symmetric exchange) and with a rank that owns nothing."""
     rng = np.random.default_rng(7)
     max_num_reqs = 32
     batch = _make_batch(rng, num_reqs=11, max_num_reqs=max_num_reqs, max_spec=4)
@@ -306,11 +316,18 @@ def test_all_to_all_reassembly_simulated(tp_size: int):
     shard_w = vocab // tp_size
     token_logits = torch.randn(batch.num_tokens, vocab, device=DEVICE)
 
-    results = _shard_all_ranks(batch, max_num_reqs, tp_size)
+    # The owner table leaves rank 0 empty.
+    owners_np = 1 + np.arange(max_num_reqs) % (tp_size - 1) if owner_table else None
+    results = _shard_all_ranks(
+        batch, max_num_reqs, tp_size, owners_np=owners_np, pad_blocks=pad_blocks
+    )
     sorted_logits_indices = results[0][1]
     num_logits_per_rank = results[0][2].num_logits_per_rank
+    if pad_blocks:
+        assert len(set(num_logits_per_rank)) == 1
     bounds = np.zeros(tp_size + 1, dtype=np.int64)
     np.cumsum(num_logits_per_rank, out=bounds[1:])
+    assert len(sorted_logits_indices) == bounds[-1]
 
     # send_r = rank r's vocab shard of the owner-sorted rows, with no further
     # permute; chunk d of send_r goes to rank d.
@@ -325,7 +342,9 @@ def test_all_to_all_reassembly_simulated(tp_size: int):
         # Reassemble source-rank-major chunks into full-vocab rows, mirroring
         # all_to_all_vocab_shards (source-rank order is vocab-shard order).
         reassembled = (
-            recv.view(tp_size, metadata.num_local_logits, shard_w)
+            recv.view(tp_size, num_logits_per_rank[rank], shard_w)[
+                :, : metadata.num_local_logits
+            ]
             .permute(1, 0, 2)
             .reshape(metadata.num_local_logits, vocab)
         )

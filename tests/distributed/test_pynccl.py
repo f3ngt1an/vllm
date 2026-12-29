@@ -448,6 +448,66 @@ def test_pynccl_all_to_all_single():
 
 
 @worker_fn_wrapper
+def symm_mem_all_to_all_worker_fn():
+    with ensure_current_vllm_config():
+        ensure_model_parallel_initialized(2, 1)
+    tp_group = get_tp_group()
+    comm = tp_group.device_communicator
+    rank, world_size = tp_group.rank_in_group, tp_group.world_size
+
+    def exchange(rows: int, width: int, dtype: torch.dtype) -> torch.Tensor | None:
+        """Block d of rank r's input holds r * 100 + d * 10 + its row index % 8."""
+        row_ids = torch.arange(world_size * rows, device=tp_group.device)
+        send = (rank * 100 + (row_ids // rows) * 10 + row_ids % rows % 8)[:, None]
+        send = send.to(dtype).expand(-1, width)
+        out = comm.symm_mem_all_to_all(send.contiguous())
+        if out is not None:
+            torch.accelerator.synchronize()
+            expected = (row_ids // rows) * 100 + rank * 10 + row_ids % rows % 8
+            expected = expected[:, None].to(dtype).expand(-1, width)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        return out
+
+    # 8 KiB per peer takes the all-gather; 1 MiB and up the copy-engine
+    # all-to-all, whose registered buffers grow from 1 to 2 MiB.
+    for rows, width, dtype in (
+        (2, 1024, torch.float32),
+        (256, 1024, torch.float32),
+        (512, 1024, torch.float32),
+        (512, 1024, torch.bfloat16),
+    ):
+        out = exchange(rows, width, dtype)
+        assert (out is not None) == envs.VLLM_NCCL_SYMM_ALL_TO_ALL
+    if out is None:
+        return
+    # Its registered buffers exist now, so a CUDA graph can capture it.
+    send = torch.zeros(world_size * 256, 1024, device=tp_group.device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = comm.symm_mem_all_to_all(send)
+    block_ids = torch.arange(world_size, device=send.device).repeat_interleave(256)
+    send.copy_((block_ids + rank * 10)[:, None])
+    graph.replay()
+    torch.accelerator.synchronize()
+    expected = (block_ids * 10 + rank)[:, None].float().expand(-1, 1024)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cuda_communicator_symm_mem_all_to_all(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+):
+    if enabled:
+        if not NCCLLibrary().has_symbol("ncclAlltoAllConfig"):
+            pytest.skip("Needs NCCL >= 2.31 (ncclAlltoAllConfig).")
+        monkeypatch.setenv("VLLM_NCCL_SYMM_ALL_TO_ALL", "1")
+    distributed_run(symm_mem_all_to_all_worker_fn, 2)
+
+
+@worker_fn_wrapper
 def all_gatherv_worker_fn():
     pynccl_comm = PyNcclCommunicator(
         get_world_group().cpu_group, device=get_world_group().device

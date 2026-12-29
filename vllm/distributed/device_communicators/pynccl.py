@@ -12,10 +12,12 @@ from torch.distributed import ProcessGroup, ReduceOp
 
 import vllm.envs as envs
 from vllm.distributed.device_communicators.pynccl_wrapper import (
+    NCCL_CTA_POLICY_ZERO,
     NCCL_UNIQUE_ID_BYTES,
     NCCLLibrary,
     buffer_type,
     cudaStream_t,
+    ncclCollConfig,
     ncclComm_t,
     ncclDataTypeEnum,
     ncclRedOpTypeEnum,
@@ -26,6 +28,8 @@ from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
 
 logger = init_logger(__name__)
+
+_ZERO_CTA_CONFIG = ncclCollConfig.with_cta_policy(NCCL_CTA_POLICY_ZERO)
 
 _warmup_tls = threading.local()
 
@@ -569,6 +573,30 @@ class PyNcclCommunicator:
             send_ptr += send_rows * row_bytes
             recv_ptr += recv_rows * row_bytes
         self.nccl.ncclGroupEnd()
+
+    def all_to_all_zero_sm(
+        self,
+        output_tensor: torch.Tensor,
+        input_tensor: torch.Tensor,
+        stream: torch.Stream | None = None,
+    ):
+        """All-to-all of equal dim-0 blocks with NCCL's zero-CTA policy: on
+        buffers registered as symmetric windows, NCCL runs it on copy engines
+        without SMs or per-peer point-to-point buffers. Needs NCCL >= 2.31.
+        """
+        if self.disabled:
+            return
+        assert input_tensor.is_contiguous() and output_tensor.is_contiguous()
+        comm, nccl_stream = self._resolve_stream(stream)
+        self.nccl.ncclAlltoAllConfig(
+            buffer_type(input_tensor.data_ptr()),
+            buffer_type(output_tensor.data_ptr()),
+            input_tensor.numel() // self.world_size,
+            ncclDataTypeEnum.from_torch(input_tensor.dtype),
+            comm,
+            nccl_stream,
+            _ZERO_CTA_CONFIG,
+        )
 
     def _send(
         self,
