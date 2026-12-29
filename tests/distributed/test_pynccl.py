@@ -24,6 +24,7 @@ from vllm.distributed.parallel_state import (
     init_model_parallel_group,
 )
 from vllm.utils.system_utils import update_environment_variables
+from vllm.v1.worker.gpu.sample.batch_shard import all_to_all_vocab_shards
 
 mp.set_start_method("spawn", force=True)
 
@@ -480,6 +481,14 @@ def symm_mem_all_to_all_worker_fn():
         assert (out is not None) == envs.VLLM_NCCL_SYMM_ALL_TO_ALL
     if out is None:
         return
+    # Through the sampling exchange: equal blocks, of which rank 0 keeps no rows.
+    num_local_rows = 0 if rank == 0 else 3
+    for rows in (4, 256):
+        shard = torch.full((world_size * rows, 1024), float(rank), device=out.device)
+        logits = all_to_all_vocab_shards(shard, [rows] * world_size, num_local_rows)
+        expected = torch.arange(world_size, device=out.device).float()
+        expected = expected.repeat_interleave(1024).expand(num_local_rows, -1)
+        torch.testing.assert_close(logits, expected, rtol=0, atol=0)
     # Its registered buffers exist now, so a CUDA graph can capture it.
     send = torch.zeros(world_size * 256, 1024, device=tp_group.device)
     graph = torch.cuda.CUDAGraph()

@@ -432,8 +432,12 @@ def all_to_all_vocab_shards(
         # Equal splits: the symmetric path, if enabled, with no P2P buffers.
         symm_recv = comm.symm_mem_all_to_all(logits_shard)
         if symm_recv is not None:
-            blocks = symm_recv.view(tp_size, send_splits[0], -1)[:, :num_local_rows]
-            return blocks.permute(1, 0, 2).reshape(num_local_rows, -1)
+            shard_width = symm_recv.shape[-1]
+            return (
+                symm_recv.view(tp_size, send_splits[0], shard_width)[:, :num_local_rows]
+                .permute(1, 0, 2)
+                .reshape(num_local_rows, tp_size * shard_width)
+            )
     recv = logits_shard.new_empty(tp_size * num_local_rows, logits_shard.shape[-1])
     recv_splits = [num_local_rows] * tp_size
     pynccl_comm = get_tp_pynccl_comm()
