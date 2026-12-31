@@ -313,10 +313,21 @@ class NcclEPGroupCache:
         self._groups: dict[_GroupKey, NcclEPGroup] = {}
         self._handles: dict[_HandleKey, NcclEPHandle] = {}
         self._expert_maps: dict[int, torch.Tensor] = {}
+        self._crosses_transport_class = False
 
     @property
     def comm(self) -> Communicator | None:
         return self._comm
+
+    @property
+    def crosses_transport_class(self) -> bool:
+        """Whether the staged or last resize moved between one LSA team and several.
+
+        The dispatch and combine kernels then change, so surviving ranks must
+        recapture CUDA graphs after `finish_resize`, and every rank must wait
+        for that before serving. Joining ranks keep their warmup graphs.
+        """
+        return self._crosses_transport_class
 
     @property
     def num_ranks(self) -> int:
@@ -346,8 +357,8 @@ class NcclEPGroupCache:
         """Create an NCCL-EP-owned communicator over an elastic EP group.
 
         Rank 0 always stays across a resize and also says whether the current
-        communicator is one LSA team, so every rank refuses a transport-class
-        change, which would invalidate survivor CUDA graphs, before setup.
+        communicator is one LSA team, so every rank, joining ranks included,
+        learns whether the resize changes the transport class.
         """
         from nccl import core as nccl_core  # type: ignore[import-not-found]
 
@@ -363,10 +374,9 @@ class NcclEPGroupCache:
             rank=rank,
             unique_id=nccl_core.UniqueId.from_bytes(bytes.fromhex(unique_id)),
         )
-        if one_team is not None and one_team != _one_lsa_team(comm):
-            raise NotImplementedError(
-                "Elastic NCCL-EP cannot resize between one LSA team and several."
-            )
+        self._crosses_transport_class = (
+            one_team is not None and one_team != _one_lsa_team(comm)
+        )
         return comm
 
     def _init_communicator(self) -> Communicator:
@@ -406,7 +416,7 @@ class NcclEPGroupCache:
     def _get_or_create_group(
         self,
         config: NcclEPGroupConfig,
-        num_experts: int,
+        num_local_experts: int,
         num_topk: int,
         token_bytes: int,
     ) -> tuple[_GroupKey, NcclEPGroup]:
@@ -422,7 +432,7 @@ class NcclEPGroupCache:
 
         # An elastic Group spans every slot, each with this rank's expert count.
         num_ranks = self.num_ranks
-        num_experts = num_experts // self._world_size * num_ranks
+        num_experts = num_local_experts * num_ranks
         recv_capacity = num_ranks * max_tokens_per_rank
         if (algorithm, layout) == ("ht", "expert_major"):
             # HT/EM uses one receive row per local expert hit by a token.
@@ -510,13 +520,20 @@ class NcclEPGroupCache:
         num_topk: int,
         token_bytes: int,
         num_ubatches: int = 1,
+        ep_size: int | None = None,
     ) -> NcclEPHandles:
-        """Look up shared phase Groups and Handles in collective order."""
-        if num_experts <= 0 or num_experts % self._world_size:
+        """Look up shared phase Groups and Handles in collective order.
+
+        `num_experts` is the expert count of `ep_size` EP ranks, by default this
+        cache's. While a resize is staged, the next EP group asks for its own.
+        """
+        ep_size = ep_size or self._world_size
+        if num_experts <= 0 or num_experts % ep_size:
             raise ValueError(
                 f"NCCL-EP requires a positive number of experts split evenly over "
-                f"{self._world_size} EP ranks, got {num_experts}."
+                f"{ep_size} EP ranks, got {num_experts}."
             )
+        num_local_experts = num_experts // ep_size
         if num_topk <= 0:
             raise ValueError("NCCL-EP requires a positive top-k count.")
         if token_bytes <= 0 or token_bytes % 16:
@@ -534,10 +551,10 @@ class NcclEPGroupCache:
                 )
 
         prefill_entry = self._get_or_create_group(
-            prefill, num_experts, num_topk, token_bytes
+            prefill, num_local_experts, num_topk, token_bytes
         )
         decode_entry = (
-            self._get_or_create_group(decode, num_experts, num_topk, token_bytes)
+            self._get_or_create_group(decode, num_local_experts, num_topk, token_bytes)
             if decode is not None
             else None
         )
@@ -571,7 +588,7 @@ class NcclEPGroupCache:
         return NcclEPHandles(
             prefill=prefill_handles,
             decode=decode_handles,
-            expert_map=self._get_expert_map(num_experts // self._world_size),
+            expert_map=self._get_expert_map(num_local_experts),
         )
 
     def _get_expert_map(self, num_local_experts: int) -> torch.Tensor:

@@ -1414,6 +1414,7 @@ class NcclEPAll2AllManager(All2AllManagerBase):
                 num_topk=kwargs["num_topk"],
                 token_bytes=kwargs["token_bytes"],
                 num_ubatches=kwargs.get("num_ubatches", 1),
+                ep_size=self.world_size,
             )
             if self._comm is None:
                 self._comm = self._group_cache.comm
@@ -1429,6 +1430,9 @@ class NcclEPAll2AllManager(All2AllManagerBase):
 
     def leave_ep(self) -> None:
         self._group_cache.leave()
+
+    def resize_keeps_cuda_graphs(self) -> bool:
+        return not self._group_cache.crosses_transport_class
 
     def max_sms_used(self) -> int | None:
         with self._lock:

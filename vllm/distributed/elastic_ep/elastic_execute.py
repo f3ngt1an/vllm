@@ -170,8 +170,10 @@ class ElasticEPScalingExecutor:
         return worker
 
     def _can_reuse_fused_moe_kernel(self) -> bool:
-        return can_reuse_fused_moe_kernel(
-            self.worker.vllm_config.parallel_config,
+        # A resize the backend's graphs do not survive takes the rebuild path.
+        return (
+            can_reuse_fused_moe_kernel(self.worker.vllm_config.parallel_config)
+            and get_ep_all2all_manager().resize_keeps_cuda_graphs()
         )
 
     @contextmanager
@@ -752,3 +754,6 @@ class ElasticEPScalingExecutor:
             self.worker.compile_or_warm_up_model()
 
         lock_workspace()
+        if not all2all_manager.resize_keeps_cuda_graphs():
+            # Peers may start LL work only once every rank has recaptured.
+            get_ep_group().barrier()

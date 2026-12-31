@@ -39,7 +39,10 @@ from vllm.distributed import (
     initialize_model_parallel,
 )
 from vllm.distributed.device_communicators.all2all import NcclEPAll2AllManager
-from vllm.distributed.device_communicators.nccl_ep import NcclEPGroupCache
+from vllm.distributed.device_communicators.nccl_ep import (
+    NcclEPGroupCache,
+    NcclEPHandles,
+)
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -108,6 +111,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 from vllm.utils.import_utils import has_nccl_ep
+from vllm.utils.nccl import query_nccl_gin_type
 from vllm.utils.network_utils import get_open_ports_list
 from vllm.v1.worker.ubatching import (
     dbo_maybe_run_recv_hook,
@@ -117,7 +121,7 @@ from vllm.v1.worker.ubatching import (
 )
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
-from .parallel_utils import ProcessGroupInfo, parallel_launch
+from .parallel_utils import GINNotAvailableError, ProcessGroupInfo, parallel_launch
 
 
 @pytest.mark.parametrize(
@@ -888,16 +892,19 @@ def _layer_expert_map(
 
 
 def _capture_graph(
-    fn: Callable[[], object], device: torch.device
+    fn: Callable[[], object], device: torch.device, warm_up: bool
 ) -> torch.cuda.CUDAGraph:
-    """Capture `fn` after one warmup run."""
+    """Capture `fn`; without `warm_up`, capture only, launching nothing first."""
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream(device=device)
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        fn()
-    stream.synchronize()
-    with torch.cuda.graph(graph, stream=stream):
+    if warm_up:
+        with torch.cuda.stream(stream):
+            fn()
+        stream.synchronize()
+    # Relax a recapture, as NCCL-EP's own is: a first launch may load kernels.
+    mode = "global" if warm_up else "relaxed"
+    with torch.cuda.graph(graph, stream=stream, capture_error_mode=mode):
         fn()
     return graph
 
@@ -910,10 +917,41 @@ def _expected_output(
     return (acts * scale).to(acts.dtype)
 
 
+def _get_handles(
+    cache: NcclEPGroupCache,
+    layout: Layout,
+    local_experts: int,
+    hidden: int,
+    ep_size: int,
+) -> NcclEPHandles:
+    """Handles for `ep_size` ranks of `local_experts` each, as vLLM asks for them."""
+    return cache.get_or_create(
+        prefill=NcclEPGroupConfig(
+            algorithm="ll", layout=layout, max_tokens_per_rank=64
+        ),
+        decode=None,
+        num_experts=local_experts * ep_size,
+        num_topk=2,
+        token_bytes=2 * hidden,
+        ep_size=ep_size,
+    )
+
+
 def _run_elastic_resize(
-    pgi: ProcessGroupInfo, ports: list[int], layout: Layout, graph_replay: bool
+    pgi: ProcessGroupInfo,
+    ports: list[int],
+    layout: Layout,
+    graph_replay: bool,
+    crossing: bool,
 ) -> None:
     # --- Setup ---
+    if crossing:
+        # LSA teams reach each other over GIN. A failed query fails the case, as
+        # in DeepEP's helper, so it is not mistaken for missing GIN.
+        gin_type = query_nccl_gin_type(torch.distributed.group.WORLD)
+        assert gin_type is not None, "Failed to determine NCCL GIN support"
+        if gin_type == 0:
+            raise GINNotAvailableError("NCCL GIN not available")
     hidden, local_experts = 1024, 2
     small, large = pgi.world_size // 2, pgi.world_size
     sizes = (small, large, small)
@@ -929,15 +967,7 @@ def _run_elastic_resize(
         max_num_ranks=large,
         joining=joining,
     )
-    handles = cache.get_or_create(
-        prefill=NcclEPGroupConfig(
-            algorithm="ll", layout=layout, max_tokens_per_rank=64
-        ),
-        decode=None,
-        num_experts=local_experts * world_size,
-        num_topk=2,
-        token_bytes=2 * hidden,
-    )
+    handles = _get_handles(cache, layout, local_experts, hidden, world_size)
     # Like vLLM's ranks, keep the adapter, and any graph, across resizes.
     adapter = NcclEPPrepareAndFinalize(
         handles,
@@ -970,6 +1000,7 @@ def _run_elastic_resize(
             graph = _capture_graph(
                 lambda: _execute(adapter, acts, weights, ids, output, layer_map, first),
                 pgi.device,
+                warm_up=True,
             )
         if graph is None:
             _execute(adapter, acts, weights, ids, output, layer_map, first)
@@ -979,9 +1010,10 @@ def _run_elastic_resize(
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
     def switch(survivor: bool, phase: int) -> None:
-        nonlocal layer_map
+        nonlocal graph, layer_map
         old_comm = cache.comm
         cache.finish_resize()
+        assert cache.crosses_transport_class == crossing
         if survivor:
             old_comm.destroy()
             # Like vLLM, a resize reallocates the layer's expert map. Clear the old
@@ -990,6 +1022,19 @@ def _run_elastic_resize(
             layer_map = _layer_expert_map(
                 sizes[phase], first, local_experts, pgi.device
             )
+        if crossing and graph is not None:
+            # Across transport classes the kernels change: survivors recapture,
+            # launching no LL work, and every rank waits for that before serving.
+            if survivor:
+                graph.reset()
+                graph = _capture_graph(
+                    lambda: _execute(
+                        adapter, acts, weights, ids, output, layer_map, first
+                    ),
+                    pgi.device,
+                    warm_up=False,
+                )
+            torch.distributed.barrier(cpu_groups[phase])
 
     # --- Phase 1: survivors serve; joining ranks warm up on their own slot ---
     if joining:
@@ -997,6 +1042,10 @@ def _run_elastic_resize(
     else:
         serve(range(small * local_experts))
         cache.prepare_resize(*_phase_group(pgi, ports[1], cpu_groups[1]))
+        # vLLM's rebuild path builds the next size's kernels before the switch.
+        staged = _get_handles(cache, layout, local_experts, hidden, large)
+        assert staged.prefill == handles.prefill
+        assert staged.expert_map is handles.expert_map
 
     # --- Phase 2: grow to all ranks ---
     # Like vLLM, switch only once every joining rank has warmed up.
@@ -1033,19 +1082,37 @@ def _run_elastic_resize(
 )
 @pytest.mark.parametrize("layout", ["rank_major", "expert_major"])
 @pytest.mark.parametrize("graph_replay", [False, True], ids=["eager", "graph"])
-def test_nccl_ep_elastic_resize(num_ranks: int, layout: Layout, graph_replay: bool):
+@pytest.mark.parametrize("crossing", [False, True], ids=["one_team", "crossing"])
+def test_nccl_ep_elastic_resize(
+    num_ranks: int,
+    layout: Layout,
+    graph_replay: bool,
+    crossing: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Grow from half the ranks to all and shrink back; routes stay exact.
 
     With graph replay, every rank replays the graph from its first step: within
     one LSA team NCCL-EP keeps graphs valid across a resize, and the adapter's
     expert map survives the layer's, which each resize reallocates.
+
+    With `crossing`, NCCL_LSA_TEAM_SIZE makes the larger group two LSA teams, so
+    each resize changes the transport class and survivors recapture their graphs.
+    The eager cases cover the kernel switch itself.
     """
     import nccl.ep  # type: ignore[import-not-found]
 
     if not hasattr(nccl.ep, "ElasticityMode"):
         pytest.skip("Requires nccl-extensions with elastic NCCL-EP Groups")
+    if crossing:
+        monkeypatch.setenv("NCCL_LSA_TEAM_SIZE", str(num_ranks // 2))
     parallel_launch(
-        num_ranks, _run_elastic_resize, get_open_ports_list(3), layout, graph_replay
+        num_ranks,
+        _run_elastic_resize,
+        get_open_ports_list(3),
+        layout,
+        graph_replay,
+        crossing,
     )
 
 

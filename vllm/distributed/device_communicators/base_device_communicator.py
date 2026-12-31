@@ -192,6 +192,10 @@ class All2AllManagerBase:
         """Called at the switch on a rank that the next EP group excludes."""
         pass
 
+    def resize_keeps_cuda_graphs(self) -> bool:
+        """Whether CUDA graphs captured before the staged EP resize stay valid."""
+        return True
+
     @contextmanager
     def mask_remote_ranks(self) -> Generator[None]:
         yield
